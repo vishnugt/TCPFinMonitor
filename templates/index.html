@@ -1,0 +1,283 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Keep-Alive Probe | Network Tools</title>
+    <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+    <div class="app">
+        <header>
+            <div class="logo">
+                <span class="logo-icon">&#9783;</span>
+                <span>Keep-Alive Probe</span>
+            </div>
+            <div class="header-meta">HTTP Connection Timeout Analyzer</div>
+        </header>
+
+        <main>
+            <section class="config-panel">
+                <h2>Configuration</h2>
+                <form id="measureForm">
+                    <div class="form-row">
+                        <div class="form-group flex-grow">
+                            <label for="url">Target URL</label>
+                            <input type="url" id="url" name="url"
+                                   placeholder="https://api.example.com/health"
+                                   required>
+                        </div>
+                        <div class="form-group">
+                            <label for="maxWait">Timeout (s)</label>
+                            <input type="number" id="maxWait" name="maxWait"
+                                   value="600" min="10" max="600">
+                        </div>
+                    </div>
+                    <div class="form-actions">
+                        <button type="submit" id="startBtn" class="btn btn-primary">
+                            <span class="btn-icon">&#9654;</span> Start Probe
+                        </button>
+                        <button type="button" id="stopBtn" class="btn btn-danger" disabled>
+                            <span class="btn-icon">&#9632;</span> Stop
+                        </button>
+                    </div>
+                </form>
+            </section>
+
+            <section class="status-panel" id="statusPanel">
+                <div class="status-grid">
+                    <div class="status-card">
+                        <div class="status-label">Status</div>
+                        <div class="status-value" id="statusValue">Idle</div>
+                    </div>
+                    <div class="status-card">
+                        <div class="status-label">Host</div>
+                        <div class="status-value" id="hostValue">-</div>
+                    </div>
+                    <div class="status-card">
+                        <div class="status-label">Port</div>
+                        <div class="status-value" id="portValue">-</div>
+                    </div>
+                    <div class="status-card">
+                        <div class="status-label">Elapsed</div>
+                        <div class="status-value" id="elapsedValue">-</div>
+                    </div>
+                    <div class="status-card result-card" id="resultCard" style="display:none;">
+                        <div class="status-label">Idle Timeout</div>
+                        <div class="status-value result-value" id="resultValue">-</div>
+                    </div>
+                </div>
+            </section>
+
+            <section class="packets-panel">
+                <div class="panel-header">
+                    <h2>Packet Log</h2>
+                    <span class="packet-count" id="packetCount">0 packets</span>
+                </div>
+                <div class="table-wrapper">
+                    <table id="packetsTable">
+                        <thead>
+                            <tr>
+                                <th class="col-time">Time</th>
+                                <th class="col-type">Type</th>
+                                <th class="col-size">Size</th>
+                                <th class="col-data">Data</th>
+                            </tr>
+                        </thead>
+                        <tbody id="packetsBody">
+                        </tbody>
+                    </table>
+                    <div class="empty-state" id="emptyState">
+                        No packets captured. Start a probe to begin.
+                    </div>
+                </div>
+            </section>
+
+            <section class="log-panel">
+                <div class="panel-header">
+                    <h2>Event Log</h2>
+                    <button class="btn btn-small" id="clearLogBtn">Clear</button>
+                </div>
+                <pre id="eventLog"></pre>
+            </section>
+        </main>
+    </div>
+
+    <script>
+        const form = document.getElementById('measureForm');
+        const urlInput = document.getElementById('url');
+        const maxWaitInput = document.getElementById('maxWait');
+        const startBtn = document.getElementById('startBtn');
+        const stopBtn = document.getElementById('stopBtn');
+        const statusValue = document.getElementById('statusValue');
+        const hostValue = document.getElementById('hostValue');
+        const portValue = document.getElementById('portValue');
+        const elapsedValue = document.getElementById('elapsedValue');
+        const resultCard = document.getElementById('resultCard');
+        const resultValue = document.getElementById('resultValue');
+        const packetsBody = document.getElementById('packetsBody');
+        const packetCount = document.getElementById('packetCount');
+        const emptyState = document.getElementById('emptyState');
+        const eventLog = document.getElementById('eventLog');
+        const clearLogBtn = document.getElementById('clearLogBtn');
+
+        let ws = null;
+        let packets = 0;
+
+        form.addEventListener('submit', function(e) {
+            e.preventDefault();
+            startMeasurement();
+        });
+
+        stopBtn.addEventListener('click', function() {
+            if (ws) {
+                ws.close();
+                ws = null;
+                setStatus('Stopped', 'stopped');
+                logEvent('Probe stopped by user');
+            }
+        });
+
+        clearLogBtn.addEventListener('click', function() {
+            eventLog.textContent = '';
+            packetsBody.innerHTML = '';
+            packets = 0;
+            updatePacketCount();
+            emptyState.style.display = 'block';
+        });
+
+        function startMeasurement() {
+            const url = urlInput.value.trim();
+            const maxWait = parseInt(maxWaitInput.value) || 600;
+
+            if (!url) {
+                alert('Please enter a URL');
+                return;
+            }
+
+            // Reset UI
+            packetsBody.innerHTML = '';
+            eventLog.textContent = '';
+            packets = 0;
+            updatePacketCount();
+            emptyState.style.display = 'block';
+            resultCard.style.display = 'none';
+            hostValue.textContent = '-';
+            portValue.textContent = '-';
+            elapsedValue.textContent = '-';
+
+            setStatus('Connecting...', 'connecting');
+            setRunning(true);
+
+            const wsProtocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+            ws = new WebSocket(`${wsProtocol}//${window.location.host}/ws`);
+
+            ws.onopen = function() {
+                ws.send(`${url}|${maxWait}`);
+                logEvent('WebSocket connected, starting probe...');
+            };
+
+            ws.onmessage = function(event) {
+                const data = event.data;
+
+                if (data === '__DONE__') {
+                    setRunning(false);
+                    ws.close();
+                    ws = null;
+                } else if (data.startsWith('__TIMER__')) {
+                    const seconds = parseInt(data.replace('__TIMER__', ''));
+                    updateTimer(seconds);
+                } else if (data.startsWith('__PACKET__')) {
+                    const parts = data.replace('__PACKET__', '').split('|');
+                    addPacket(parts[0], parts[1], parts[2], parts[3]);
+                } else if (data.startsWith('__HOST__')) {
+                    hostValue.textContent = data.replace('__HOST__', '');
+                } else if (data.startsWith('__PORT__')) {
+                    portValue.textContent = data.replace('__PORT__', '');
+                } else if (data.startsWith('__STATUS__')) {
+                    const s = data.replace('__STATUS__', '');
+                    setStatus(s, s.toLowerCase().replace(/[^a-z]/g, ''));
+                } else if (data.startsWith('__RESULT__')) {
+                    const timeout = data.replace('__RESULT__', '');
+                    showResult(timeout);
+                } else if (data.startsWith('ERROR:')) {
+                    setStatus('Error', 'error');
+                    logEvent(data);
+                } else if (data.trim()) {
+                    logEvent(data);
+                }
+            };
+
+            ws.onerror = function(error) {
+                logEvent('WebSocket error - connection failed');
+                setStatus('Error', 'error');
+                setRunning(false);
+            };
+
+            ws.onclose = function() {
+                if (startBtn.disabled) {
+                    setRunning(false);
+                }
+            };
+        }
+
+        function addPacket(time, type, size, data) {
+            emptyState.style.display = 'none';
+            packets++;
+            updatePacketCount();
+
+            const row = document.createElement('tr');
+            row.className = type === 'SEND' ? 'packet-send' : 'packet-recv';
+            row.innerHTML = `
+                <td class="col-time">${escapeHtml(time)}</td>
+                <td class="col-type"><span class="badge badge-${type.toLowerCase()}">${escapeHtml(type)}</span></td>
+                <td class="col-size">${escapeHtml(size)}</td>
+                <td class="col-data"><code>${escapeHtml(data)}</code></td>
+            `;
+            packetsBody.appendChild(row);
+            row.scrollIntoView({ behavior: 'smooth', block: 'end' });
+        }
+
+        function updatePacketCount() {
+            packetCount.textContent = `${packets} packet${packets !== 1 ? 's' : ''}`;
+        }
+
+        function updateTimer(seconds) {
+            const mins = Math.floor(seconds / 60);
+            const secs = seconds % 60;
+            elapsedValue.textContent = mins > 0 ? `${mins}m ${secs}s` : `${secs}s`;
+        }
+
+        function setStatus(text, className) {
+            statusValue.textContent = text;
+            statusValue.className = 'status-value status-' + className;
+        }
+
+        function showResult(timeout) {
+            resultCard.style.display = 'block';
+            resultValue.textContent = timeout + 's';
+            setStatus('Complete', 'complete');
+            logEvent(`Measurement complete: ${timeout}s idle timeout`);
+        }
+
+        function logEvent(text) {
+            const time = new Date().toLocaleTimeString();
+            eventLog.textContent += `[${time}] ${text}\n`;
+            eventLog.scrollTop = eventLog.scrollHeight;
+        }
+
+        function setRunning(running) {
+            startBtn.disabled = running;
+            stopBtn.disabled = !running;
+            urlInput.disabled = running;
+            maxWaitInput.disabled = running;
+        }
+
+        function escapeHtml(text) {
+            const div = document.createElement('div');
+            div.textContent = text;
+            return div.innerHTML;
+        }
+    </script>
+</body>
+</html>

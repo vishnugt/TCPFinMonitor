@@ -1,0 +1,7 @@
+services:
+  keepalive-tester:
+    build: .
+    container_name: keepalive-tester
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
